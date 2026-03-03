@@ -685,6 +685,51 @@ juicefs mount -d "sqlite3:///home/herald/my-jfs.db" /mnt/jfs/
 "sqlite3://my-jfs.db?cache=shared&_busy_timeout=5000"
 ```
 
+如果需要使用 Graft 复制能力，可以在 SQLite 元数据 URL 中启用 Graft 模式：
+
+```shell
+"sqlite3://my-jfs.db?graft=1&graft_extension_path=/opt/graft/libgraft.so&graft_push_timeout_ms=15000&graft_tag=my-volume"
+```
+
+JuiceFS 识别的 SQLite/Graft 扩展参数：
+
+- `graft=1`：启用 Graft 模式（当设置 `vfs=graft` 时也会自动启用）。
+- `graft_extension_path=...`：动态加载 Graft SQLite 扩展时使用的扩展路径。
+- `graft_push_timeout_ms=...`：每次元数据写事务成功后执行严格推送门限（`PRAGMA graft_push`）的超时时间。
+- `graft_tag=...`：用于 `file:<tag>` graft VFS 地址的卷标签。
+
+环境变量兜底：
+
+- `JUICEFS_GRAFT_EXTENSION_PATH`
+- `JUICEFS_GRAFT_PUSH_TIMEOUT_MS`
+
+如果目标构建无法使用运行时扩展加载，可在编译时启用 `-tags graftstatic` 并链接 `libgraft_ext`，通过静态初始化入口 `graft_static_init` 使用 Graft。
+
+启用 Graft 模式后，JuiceFS 会对同一卷强制单活写进程，并且只有在 `PRAGMA graft_push` 成功后才返回写成功。
+如果 `graft_push` 失败或超时，JuiceFS 会向调用方返回错误；但本地事务可能已经提交。
+
+对于 sidecar 托管的 Graft 部署，也可以在 SQLite 元数据中启用 RPC 模式：
+
+```shell
+"sqlite3://my-jfs.db?rpc=1&rpc_socket=/tmp/juicefs-graft-rpc/metadata.sock&rpc_timeout_ms=15000&rpc_volume=my-volume"
+```
+
+JuiceFS 识别的 SQLite/RPC 扩展参数：
+
+- `rpc=1`：启用 SQLite 元数据 SQL-RPC sidecar 模式。
+- `rpc_socket=...`：sidecar 暴露的 Unix Socket 路径。
+- `rpc_timeout_ms=...`：每次 RPC 请求超时时间。
+- `rpc_token=...`：可选本地 bearer token。
+- `rpc_volume=...`：可选卷标识（用于 sidecar 路由/诊断）。
+
+环境变量兜底：
+
+- `JUICEFS_RPC_SOCKET`
+- `JUICEFS_RPC_TIMEOUT_MS`
+- `JUICEFS_RPC_TOKEN`
+
+在 RPC 模式下，JuiceFS 进程不会在本地加载 Graft 扩展，所有 Graft/SQLite 访问都由 sidecar 进程处理。
+
 更多 SQLite 数据库的地址格式示例，请参考 [Go-SQLite3 Driver](https://github.com/mattn/go-sqlite3#connection-string)。
 
 :::note 注意

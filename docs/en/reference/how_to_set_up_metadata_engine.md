@@ -722,6 +722,51 @@ One can also add driver supported [PRAGMA Statements](https://www.sqlite.org/pra
 "sqlite3://my-jfs.db?cache=shared&_busy_timeout=5000"
 ```
 
+Graft mode can be enabled on top of SQLite for replicated metadata workflows:
+
+```shell
+"sqlite3://my-jfs.db?graft=1&graft_extension_path=/opt/graft/libgraft.so&graft_push_timeout_ms=15000&graft_tag=my-volume"
+```
+
+Supported JuiceFS-specific query keys in SQLite metadata URL:
+
+- `graft=1`: enables Graft mode (also enabled automatically when `vfs=graft` is present).
+- `graft_extension_path=...`: path to the Graft SQLite extension when dynamic extension loading is used.
+- `graft_push_timeout_ms=...`: timeout for strict push gate (`PRAGMA graft_push`) after each successful metadata write transaction.
+- `graft_tag=...`: volume tag used for `file:<tag>` graft VFS addressing.
+
+Environment fallback keys:
+
+- `JUICEFS_GRAFT_EXTENSION_PATH`
+- `JUICEFS_GRAFT_PUSH_TIMEOUT_MS`
+
+If runtime extension loading is unavailable in your target build, JuiceFS can use static Graft initialization in builds compiled with `-tags graftstatic` and linked with `libgraft_ext` (`graft_static_init`).
+
+When Graft mode is enabled, JuiceFS enforces a single active metadata writer process per volume and returns write success only after `PRAGMA graft_push` succeeds.
+If `graft_push` fails or times out, JuiceFS returns an error to the caller even though the local transaction may already be committed.
+
+For sidecar-managed Graft deployments, SQLite metadata can run in RPC mode:
+
+```shell
+"sqlite3://my-jfs.db?rpc=1&rpc_socket=/tmp/juicefs-graft-rpc/metadata.sock&rpc_timeout_ms=15000&rpc_volume=my-volume"
+```
+
+Supported JuiceFS-specific RPC keys in SQLite metadata URL:
+
+- `rpc=1`: enable SQL-RPC sidecar mode for SQLite metadata.
+- `rpc_socket=...`: Unix socket path exposed by the sidecar.
+- `rpc_timeout_ms=...`: per-request RPC timeout.
+- `rpc_token=...`: optional local bearer token.
+- `rpc_volume=...`: optional logical volume id for sidecar routing/diagnostics.
+
+Environment fallback keys:
+
+- `JUICEFS_RPC_SOCKET`
+- `JUICEFS_RPC_TIMEOUT_MS`
+- `JUICEFS_RPC_TOKEN`
+
+In RPC mode, JuiceFS does not load the Graft extension in-process; all Graft/SQLite operations are delegated to the sidecar process.
+
 For more examples of SQLite database address format, please refer to [Go-SQLite3 Driver](https://github.com/mattn/go-sqlite3#connection-string).
 
 :::note

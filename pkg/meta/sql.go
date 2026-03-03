@@ -271,6 +271,9 @@ type dbMeta struct {
 	noReadOnlyTxn bool
 	statement     map[string]string
 	tablePrefix   string
+	graft         graftConfig
+	graftLock     graftProcessLock
+	graftPushExec func(context.Context) error
 }
 
 var _ Meta = (*dbMeta)(nil)
@@ -452,23 +455,53 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 		tablePrefix = "jfs_" + tablePrefix + "_"
 	}
 
-	if driver == "sqlite3" {
+	rpcCfg, err := parseRPCConfig(driver, &query)
+	if err != nil {
+		return nil, err
+	}
+	if rpcCfg.enabled {
+		stripLocalGraftKeys(&query)
+	}
+	var graftCfg graftConfig
+	if !rpcCfg.enabled {
+		graftCfg, err = parseGraftConfig(driver, &query)
+		if err != nil {
+			return nil, err
+		}
+	}
+	lockKey := addr
+
+	if driver == "sqlite3" && graftCfg.enabled && graftCfg.tag != "" {
+		baseUrl = "file:" + graftCfg.tag
+		if !query.Has("vfs") {
+			query.Set("vfs", "graft")
+		}
+	}
+	if driver == "sqlite3" && graftCfg.enabled {
+		lockKey = "sqlite3:" + baseUrl
+	}
+
+	if driver == "sqlite3" && !rpcCfg.enabled {
 		if !query.Has("cache") {
 			query.Add("cache", "shared")
 		}
 		if !query.Has("_journal") && !query.Has("_journal_mode") {
-			query.Add("_journal", "WAL")
+			if graftCfg.enabled {
+				query.Add("_journal", "MEMORY")
+			} else {
+				query.Add("_journal", "WAL")
+			}
 		}
 		if !query.Has("_timeout") && !query.Has("_busy_timeout") {
 			query.Add("_timeout", "5000")
 		}
 	}
 
+	sqliteAddr := baseUrl
 	if encode := query.Encode(); encode != "" {
-		addr = fmt.Sprintf("%s?%s", baseUrl, encode)
-	} else {
-		addr = baseUrl
+		sqliteAddr = fmt.Sprintf("%s?%s", baseUrl, encode)
 	}
+	addr = sqliteAddr
 
 	if driver == "postgres" {
 		addr = driver + "://" + addr
@@ -497,6 +530,23 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 
 	if driver == "sqlite3" {
 		DirBatchNum["db"] = 4096 // SQLITE_MAX_VARIABLE_NUMBER limit
+		if rpcCfg.enabled {
+			if driver, err = registerSQLiteRPCDriver(); err != nil {
+				return nil, err
+			}
+			addr = sqliteRPCDSN{
+				Socket:    rpcCfg.socket,
+				Timeout:   rpcCfg.timeout,
+				Token:     rpcCfg.token,
+				Volume:    rpcCfg.volume,
+				DBURI:     sqliteAddr,
+				DebugName: baseUrl,
+			}.encode()
+		} else if graftCfg.enabled {
+			if driver, err = registerSQLiteGraftDriver(graftCfg); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	engine, err := xorm.NewEngine(driver, addr)
@@ -539,6 +589,15 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 		db:          engine,
 		statement:   make(map[string]string),
 		tablePrefix: tablePrefix,
+		graft:       graftCfg,
+	}
+	if graftCfg.enabled {
+		lock, lockErr := acquireGraftProcessLock(lockKey)
+		if lockErr != nil {
+			_ = engine.Close()
+			return nil, lockErr
+		}
+		m.graftLock = lock
 	}
 	m.initStatement()
 	m.spool = &sync.Pool{
@@ -555,11 +614,15 @@ func newSQLMeta(driver, addr string, conf *Config) (Meta, error) {
 }
 
 func (m *dbMeta) Shutdown() error {
+	m.releaseGraftProcessLock()
 	return m.db.Close()
 }
 
 func (m *dbMeta) Name() string {
 	name := m.db.DriverName()
+	if strings.HasPrefix(name, "sqlite3_graft_") || strings.HasPrefix(name, "sqlite3_rpc") {
+		name = "sqlite3"
+	}
 	if name == "pgx" {
 		name = "postgres"
 	}
@@ -1076,6 +1139,11 @@ func (m *dbMeta) txn(f func(s *xorm.Session) error, inodes ...Ino) error {
 		} else if err == nil && i > 1 {
 			logger.Warnf("Transaction succeeded after %d tries (%s), inodes: %v, method: %s, last error: %s", i+1, time.Since(start), inodes, method.name(context.TODO()), lastErr)
 		}
+		if err == nil {
+			if gateErr := m.runGraftPushGate(); gateErr != nil {
+				return gateErr
+			}
+		}
 		return err
 	}
 	logger.Warnf("Already tried 50 times, returning: %s", lastErr)
@@ -1163,6 +1231,11 @@ func (m *dbMeta) simpleTxn(ctx context.Context, f func(s *xorm.Session) error) e
 		err := f(s)
 		if eno, ok := err.(syscall.Errno); ok && eno == 0 {
 			err = nil
+		}
+		if err == nil {
+			if gateErr := m.runGraftPushGate(); gateErr != nil {
+				err = gateErr
+			}
 		}
 		if err != nil && m.shouldRetry(err) {
 			m.txRestart.WithLabelValues(method.name(ctx)).Add(1)
